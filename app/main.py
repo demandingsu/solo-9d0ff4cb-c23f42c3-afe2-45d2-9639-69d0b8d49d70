@@ -10,14 +10,36 @@
 from __future__ import annotations
 
 import json
+import math
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, model_validator
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import db
 from .solver import NoteSpec, solve_phrase, validate_layout
+
+
+def _finite_beat(value: float) -> float:
+    """起止拍只接受有限数：1e309 这类溢出值会被 JSON 解析成 Inf，必须在边界拒绝。"""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError("起止拍必须是有限数值，不能是溢出值、Infinity 或 NaN（例如 1e309）")
+    return float(value)
+
+
+def _json_safe(value: Any) -> Any:
+    """递归清洗响应数据中的非有限浮点，避免 Starlette 以 allow_nan=False 渲染时 500。"""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 @asynccontextmanager
@@ -39,12 +61,27 @@ app = FastAPI(
 MAX_NOTES = 12
 
 
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    # Pydantic 的错误对象可能把原始输入（如 1e309 解析出的 Inf）放在 input 里；
+    # FastAPI 默认处理器直接用 allow_nan=False 序列化，会把本应是 422 的响应变成 500。
+    errors = _json_safe(jsonable_encoder(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
 class NoteIn(BaseModel):
     pitch: int = Field(ge=0, le=127, description="MIDI 式半音编号")
-    start_beat: float = Field(ge=0, description="起拍（含）")
-    end_beat: float = Field(gt=0, description="止拍（不含）")
+    start_beat: float = Field(ge=0, description="起拍（含），必须是有限数")
+    end_beat: float = Field(gt=0, description="止拍（不含），必须是有限数")
     fixed_string: Optional[int] = Field(default=None, ge=1, le=6)
     fixed_fret: Optional[int] = Field(default=None, ge=0)
+
+    @field_validator("start_beat", "end_beat")
+    @classmethod
+    def _finite_beats(cls, v: float) -> float:
+        return _finite_beat(v)
 
     @model_validator(mode="after")
     def _check(self):
@@ -86,8 +123,13 @@ class FixIn(BaseModel):
 
 class TimingIn(BaseModel):
     note_id: int
-    start_beat: float = Field(ge=0)
-    end_beat: float = Field(gt=0)
+    start_beat: float = Field(ge=0, description="起拍（含），必须是有限数")
+    end_beat: float = Field(gt=0, description="止拍（不含），必须是有限数")
+
+    @field_validator("start_beat", "end_beat")
+    @classmethod
+    def _finite_beats(cls, v: float) -> float:
+        return _finite_beat(v)
 
     @model_validator(mode="after")
     def _check(self):
@@ -137,14 +179,56 @@ def _specs(notes: list[dict], strings: list[int]) -> list[NoteSpec]:
     ]
 
 
+_BEAT_FIELDS = ("start_beat", "end_beat")
+_BEAT_LABELS = {"start_beat": "起拍", "end_beat": "止拍"}
+
+
+def _is_finite_beat(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
+def _beat_gaps(notes: list[dict]) -> list[dict[str, Any]]:
+    """列出拍位缺失/非有限（旧库坏数据）的音符，供详情展示与重排拦截。"""
+    gaps: list[dict[str, Any]] = []
+    for n in notes:
+        missing = [f for f in _BEAT_FIELDS if not _is_finite_beat(n.get(f))]
+        if missing:
+            gaps.append(
+                {
+                    "note_id": n["id"],
+                    "seq": n["seq"],
+                    "pitch": n["pitch"],
+                    "missing_beats": missing,
+                    "start_beat": n["start_beat"] if _is_finite_beat(n["start_beat"]) else None,
+                    "end_beat": n["end_beat"] if _is_finite_beat(n["end_beat"]) else None,
+                }
+            )
+    return gaps
+
+
 def _song_payload(conn, song: dict, include_runs: bool = False) -> dict:
     notes = _load_notes(conn, song["id"])
-    ok, problems = validate_layout(
-        _specs(notes, song["strings"]),
-        song["strings"],
-        song["max_fret"],
-        song["max_span"],
-    )
+    gaps = _beat_gaps(notes)
+    if gaps:
+        # 坏拍位无法参与区间/跨度校验；详情仍须 200 打开，并明确列出待补拍音符。
+        ok = False
+        problems = [
+            f"音 {g['note_id']}（第 {g['seq'] + 1} 个音，音高 {g['pitch']}）的"
+            + "、".join(_BEAT_LABELS[f] for f in g["missing_beats"])
+            + "缺失或为非有限值（如溢出的 1e309），请补拍后再重排"
+            for g in gaps
+        ]
+    else:
+        ok, problems = validate_layout(
+            _specs(notes, song["strings"]),
+            song["strings"],
+            song["max_fret"],
+            song["max_span"],
+        )
     payload = {
         "song": {
             "id": song["id"],
@@ -156,8 +240,12 @@ def _song_payload(conn, song: dict, include_runs: bool = False) -> dict:
             "current_run_version": song["current_run_version"],
             "layout_valid": ok,
             "layout_problems": problems,
+            "timing_complete": not gaps,
         },
         "notes": notes,
+        # 需要补拍的音符（坏拍位在 notes 中已显示为 null）。
+        "needs_timing": gaps,
+        "missing_timing_note_ids": [g["note_id"] for g in gaps],
     }
     if include_runs:
         runs = conn.execute(
@@ -169,8 +257,8 @@ def _song_payload(conn, song: dict, include_runs: bool = False) -> dict:
                 "id": r["id"],
                 "status": r["status"],
                 "created_at": r["created_at"],
-                "request": json.loads(r["request"]),
-                "result": json.loads(r["result"]),
+                "request": db.safe_json_loads(r["request"]),
+                "result": db.safe_json_loads(r["result"]),
             }
             for r in runs
         ]
@@ -236,12 +324,19 @@ def delete_song(song_id: int):
     tags=["refingering"],
     summary="重排乐句（可附带固定/拍位更正）",
     responses={
+        422: {
+            "description": (
+                "请求体校验失败（如起止拍为 1e309/Infinity/NaN 等非有限值），或库内仍有"
+                "本次 timings 未补齐的坏拍位（detail.code=missing_beats，含 note_ids/notes）。"
+                "整次写入取消，库内数据不变。"
+            )
+        },
         409: {
             "description": (
                 "无法重排。响应含 conflict 列表（code/message/note_ids/detail），"
                 "库内现用谱、固定项与拍位保持不变，版本号不变。"
             )
-        }
+        },
     },
 )
 def run_refingering(song_id: int, payload: RunIn):
@@ -293,6 +388,23 @@ def run_refingering(song_id: int, payload: RunIn):
             n["start_beat"] = timing.start_beat
             n["end_beat"] = timing.end_beat
 
+        # 旧库坏拍位可能没有被本次 timings 覆盖：列出音符并退回，不做任何写入。
+        gaps = _beat_gaps(trial_notes)
+        if gaps:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "missing_beats",
+                    "message": (
+                        "仍有音符的起止拍缺失或为非有限值，请先用 "
+                        "POST /songs/{id}/timing 单独补拍，或在本次重排的 timings 中"
+                        "把这些音符的起止拍一并补齐后再重排"
+                    ),
+                    "note_ids": [g["note_id"] for g in gaps],
+                    "notes": gaps,
+                },
+            )
+
         specs = _specs(trial_notes, song["strings"])
         result = solve_phrase(specs, song["strings"], song["max_fret"], song["max_span"])
 
@@ -307,8 +419,8 @@ def run_refingering(song_id: int, payload: RunIn):
                 (
                     song_id,
                     "infeasible",
-                    json.dumps(request_snapshot),
-                    json.dumps(result.to_dict()),
+                    json.dumps(request_snapshot, allow_nan=False),
+                    json.dumps(result.to_dict(), allow_nan=False),
                 ),
             )
             # 失败不写 notes：现用谱与固定项保持原样，仅把请求和诊断记进 runs 供复查。
@@ -317,7 +429,12 @@ def run_refingering(song_id: int, payload: RunIn):
         new_version = song["current_run_version"] + 1
         cur = conn.execute(
             "INSERT INTO runs (song_id, status, request, result) VALUES (?,?,?,?)",
-            (song_id, "ok", json.dumps(request_snapshot), json.dumps(result.to_dict())),
+            (
+                song_id,
+                "ok",
+                json.dumps(request_snapshot, allow_nan=False),
+                json.dumps(result.to_dict(), allow_nan=False),
+            ),
         )
         run_id = cur.lastrowid
 
@@ -366,9 +483,10 @@ def _conflict_response(conn, song: dict, result):
     body["conflict"] = result.to_dict()["conflicts"]
     body["candidates"] = result.to_dict()["candidates"]
     body["message"] = "无法重排，现用谱与固定项均保持不变"
-    # 用 409 表示业务冲突（不是格式错误）。
+    # 用 409 表示业务冲突（不是格式错误）；_json_safe + allow_nan=False 保证
+    # 任何残留的非有限浮点都不会让响应变成非法 JSON 或触发 500。
     return Response(
-        content=json.dumps(body, ensure_ascii=False),
+        content=json.dumps(_json_safe(body), ensure_ascii=False, allow_nan=False),
         status_code=409,
         media_type="application/json",
     )

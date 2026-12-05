@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -66,6 +67,31 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
 
 
+def finite_float(value: Any) -> float | None:
+    """把读出的拍位归一为有限 float；非有限值（旧库中可能由 1e309 写成 Inf）返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def sanitize_json(value: Any) -> Any:
+    """递归把 JSON 结构里的非有限浮点（Infinity/NaN）换成 None，保证响应可序列化。"""
+    if isinstance(value, dict):
+        return {k: sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def safe_json_loads(text: str) -> Any:
+    """解析 runs 表里的 JSON 快照，并清洗其中的非有限拍位。"""
+    return sanitize_json(json.loads(text))
+
+
 @contextmanager
 def connection() -> Iterator[sqlite3.Connection]:
     conn = _connect()
@@ -98,8 +124,10 @@ def row_to_note(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"],
         "seq": row["seq"],
         "pitch": row["pitch"],
-        "start_beat": row["start_beat"],
-        "end_beat": row["end_beat"],
+        # 旧库可能写入了 Inf（如止拍 1e309 溢出）；对外统一显示为 null，
+        # 由 API 层列出待补拍的音符，而不是让详情接口 500。
+        "start_beat": finite_float(row["start_beat"]),
+        "end_beat": finite_float(row["end_beat"]),
         "fixed": (
             {"string": row["fixed_string"], "fret": row["fixed_fret"]}
             if row["fixed_string"] is not None and row["fixed_fret"] is not None

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -400,6 +401,14 @@ def validate_layout(
     problems: list[str] = []
     placed: list[tuple[NoteSpec, Placement]] = []
     for note in notes:
+        if not (
+            isinstance(note.start, (int, float))
+            and isinstance(note.end, (int, float))
+            and math.isfinite(note.start)
+            and math.isfinite(note.end)
+        ):
+            problems.append(f"音 {note.id} 的起止拍缺失或不是有限数，需补拍")
+            continue
         current = note.current
         if current is None:
             problems.append(f"音 {note.id} 尚未排版")
